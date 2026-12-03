@@ -1,31 +1,81 @@
+# =============================================================================
+# BACKEND CI (Continuous Integration) PIPELINE
+# =============================================================================
+# WHAT IS CI?
+#   Continuous Integration = every time code is pushed or a Pull Request is
+#   opened, an automated pipeline runs to PROVE the code is healthy:
+#   it is formatted, it is linted, it is secure, and the tests pass.
+#   The goal is to catch problems EARLY (on the server, not on the customer).
+#
+# WHERE DOES THIS FILE LIVE?
+#   GitHub Actions automatically discovers any .yml file inside
+#   ".github/workflows/". You can have many workflow files in that folder.
+#
+# THE BIG PICTURE FOR THIS FILE (3 jobs, run in order):
+#   quality  -->  test  -->  build
+#   (lint)        (pytest)   (package the app into an artifact)
+# =============================================================================
+
+# 'name' is the human-friendly label shown in the GitHub "Actions" tab.
+# Other workflows can also REFERENCE this name (see cd.yml -> workflow_run).
 name: Backend CI
 
+# -----------------------------------------------------------------------------
+# 'on' = the TRIGGERS. These define WHEN this workflow should run.
+# -----------------------------------------------------------------------------
 on:
+  # Trigger #1: when someone opens/updates a Pull Request that targets 'main'.
+  # This is your "gatekeeper" - it checks code BEFORE it is merged.
   pull_request:
     branches:
       - main
-  
+
+  # Trigger #2: when commits are PUSHED directly to 'main'
+  # (typically right after a PR is merged).
   push:
     branches:
       - main
+    # 'paths' is a FILTER: only run when these files actually changed.
+    # No point re-running the whole backend pipeline if only a README changed.
     paths:
-      - 'alembic.ini'
-      - 'migrations/**'
-      - 'requirements.txt'
-      - '**.py'
+      - 'alembic.ini'       # database migration config
+      - 'migrations/**'     # '**' means "this folder and everything inside it"
+      - 'requirements.txt'  # python dependencies changed
+      - '**.py'             # any Python file anywhere in the repo
 
+# -----------------------------------------------------------------------------
+# 'env' at the top level = GLOBAL variables available to EVERY job & step.
+# Define a value once here, reuse it everywhere with ${{ env.NAME }}.
+# This avoids "magic numbers" and makes upgrades a one-line change.
+# -----------------------------------------------------------------------------
 env:
   PYTHON_VERSION: '3.11'
 
+# -----------------------------------------------------------------------------
+# 'jobs' = the units of work. By DEFAULT all jobs run IN PARALLEL on separate
+# fresh machines. We use 'needs:' below to force an order (a pipeline).
+# -----------------------------------------------------------------------------
 jobs:
-  quality:
-    name: Code Quality Checks
-    runs-on: ubuntu-latest
 
+  # ===========================================================================
+  # JOB 1: QUALITY  -> static checks on the code (no running of the app)
+  # ===========================================================================
+  quality:
+    name: Code Quality Checks      # display name for this job in the UI
+    runs-on: ubuntu-latest         # the OS/VM GitHub spins up (a fresh Linux box)
+
+    # 'steps' run SEQUENTIALLY, top to bottom, on the SAME machine.
+    # If a step fails, the job stops (unless we say continue-on-error).
     steps:
+      # 'uses:' pulls in a pre-built, reusable Action from the marketplace.
+      # actions/checkout clones YOUR repo onto the runner so we can work on it.
+      # Without this step, the machine is empty - it has no code!
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # Install the exact Python version we pinned in env, above.
+      # 'with:' passes inputs/parameters to an action.
+      # 'cache: pip' saves downloaded packages between runs = faster builds.
       - name: Setup Python ${{ env.PYTHON_VERSION }}
         uses: actions/setup-python@v5
         with:
@@ -33,58 +83,87 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements.txt'
 
+      # 'run:' executes shell commands directly on the runner.
+      # These are the tools that inspect code quality.
       - name: Install Linting Tool
         run: |
           pip install flake8 black isort bandit
 
+      # Black = code FORMATTER. '--check' means "don't change files, just tell
+      # me if they're wrongly formatted". The '|| echo ...' prints a friendly
+      # hint instead of crashing.
+      # 'continue-on-error: true' = even if this fails, KEEP GOING. We treat
+      # formatting as a warning here, not a hard blocker.
       - name: Check formatting (Black)
         run: black --check --diff app/ || echo "Run 'black app/' locally to fix"
         continue-on-error: true
-      
+
+      # isort = checks that import statements are sorted/organized.
       - name: check imports
         run: isort --check-only app/
         continue-on-error: true
 
+      # flake8 = LINTER (finds bugs & style issues).
+      # First line: only the most serious errors (E9/F63/F7/F82) -> these FAIL.
+      # Second line: style report but '--exit-zero' = never fail, just inform.
       - name: Lint with flake8
         run: |
           flake8 app/ --count --select=E9,F63,F7,F82 --show-source --statistics
           flake8 app/ --count --exit-zero --max-complexity=10 --max-line-length=88 --statistics
 
+      # Bandit = SECURITY scanner for Python (finds insecure code patterns).
+      # We write the results to a JSON file. '|| true' = never let it fail
+      # the build; we just want the report.
       - name: Security scan (Bandit)
         run: |
           bandit -r app/ -f json -o bandit-report.json || true
 
+      # ARTIFACTS = files you want to KEEP after the job's machine is destroyed.
+      # The runner is thrown away when the job ends, so anything you want to
+      # download later (reports, builds) must be UPLOADED as an artifact.
       - name: Upload security report
         uses: actions/upload-artifact@v4
         with:
-          name: security-report
-          path: bandit-report.json
-          retention-days: 7
+          name: security-report        # the name you'll see in the UI
+          path: bandit-report.json      # which file(s) to save
+          retention-days: 7             # auto-delete after 7 days (saves storage)
 
-
+  # ===========================================================================
+  # JOB 2: TEST  -> actually run the app's automated tests against a real DB
+  # ===========================================================================
   test:
     name: Run Test
     runs-on: ubuntu-latest
+    # 'needs:' creates a DEPENDENCY. This job waits for 'quality' to PASS first.
+    # If quality fails, test never runs. This is how we build a pipeline order.
     needs: quality
 
+    # 'services' = extra Docker containers that run ALONGSIDE your job.
+    # Here we spin up a throwaway PostgreSQL database just for testing,
+    # so tests run against a real DB without touching production.
     services:
       postgres:
-        image: postgres:15
-        env:
+        image: postgres:15            # the Docker image to run
+        env:                          # configure the test database
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
           POSTGRES_DB: testdb
+        # HEALTH CHECK: don't start testing until Postgres is actually ready
+        # to accept connections. 'pg_isready' is Postgres's own readiness probe.
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
         ports:
-          - 5432:5432
+          - 5432:5432                 # expose DB port so the job can reach it
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # NOTE: this is a brand-new, separate machine from the 'quality' job.
+      # That's why we must checkout + setup Python AGAIN here.
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -94,8 +173,11 @@ jobs:
       - name: Install dependencies
         run: |
           pip install pytest pytest-cov alembic
-          pip install -r requirements.txt
+          pip install -r requirements.txt   # the app's own dependencies
 
+      # Run database migrations to build the schema in our test DB.
+      # 'env:' at STEP level = variables only for THIS step.
+      # alembic reads these to know which DB to connect to.
       - name: Setup DB
         env:
           DATABASE_HOST: localhost
@@ -103,10 +185,20 @@ jobs:
           DATABASE_NAME: testdb
           DATABASE_USER: test
           DATABASE_PASSWORD: test
+          # NOTE: this secret is a DUMMY value, fine for throwaway test DBs.
+          # NEVER hardcode REAL secrets in a workflow - use GitHub Secrets.
           SECRET_KEY: uyuyyei%GYWGuehbk-#!jhdbiGGG
         run: |
-          alembic upgrade head
+          alembic upgrade head          # apply all migrations -> latest schema
 
+      # Run the actual test suite with coverage measurement.
+      #   --cov=app          measure how much of 'app/' is exercised by tests
+      #   --cov-report=xml   machine-readable coverage (for external tools)
+      #   --cov-report=html  human-readable coverage webpage (htmlcov/)
+      #   --cov-report=term  print a summary table in the logs
+      #   -v                 verbose: show each test name as it runs
+      # (Reminder: NEVER put '# comments' after the '\' line-continuations
+      #  below - the backslash must be the LAST character or the shell breaks.)
       - name: Run Pytest
         env:
           DATABASE_HOST: localhost
@@ -124,6 +216,7 @@ jobs:
             --cov-report=term \
             -v
 
+      # Save the coverage reports as a downloadable artifact.
       - name: Upload coverage
         uses: actions/upload-artifact@v4
         with:
@@ -133,23 +226,32 @@ jobs:
             coverage.xml
           retention-days: 7
 
-
+  # ===========================================================================
+  # JOB 3: BUILD  -> package the app into a single file ready for deployment
+  # ===========================================================================
   build:
     name: Build Deployment Artifact
     runs-on: ubuntu-latest
+    # This job waits for BOTH quality AND test to pass (a list of dependencies).
+    # Only build if the code is clean AND the tests are green.
     needs: [quality, test]
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # Collect the files the server actually needs, then compress them into
+      # one .tar.gz "package". This package is the EXACT thing we will deploy,
+      # so what we tested is what we ship (reproducibility).
       - name: Create the Artifact
         run: |
           mkdir -p package
           cp -r alembic.ini  app/  migrations/  requirements.txt  run.py package/
-          tar -czf backend.tar.gz -C package .
-          tar -tzf backend.tar.gz
+          tar -czf backend.tar.gz -C package .   # -c create, -z gzip, -f file
+          tar -tzf backend.tar.gz                # -t list contents (sanity check)
 
+      # Upload the package so the CD (deploy) workflow can download & ship it.
+      # THIS is the handoff point between CI (build) and CD (deploy).
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

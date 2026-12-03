@@ -1,52 +1,94 @@
-name: Deploy 
+# =============================================================================
+# BACKEND CD (Continuous Deployment) PIPELINE
+# =============================================================================
+# WHAT IS CD?
+#   Continuous Deployment = once CI has PROVEN the code is good, automatically
+#   ship that exact build to the live server. CI asks "is it correct?";
+#   CD asks "get it running in production".
+#
+# THE KEY IDEA OF THIS FILE:
+#   This workflow does NOT trigger on a git push. It triggers ONLY when the
+#   "Backend CI" workflow finishes successfully. CI builds the artifact;
+#   CD downloads that same artifact and deploys it. (CI -> CD handoff.)
+# =============================================================================
 
+name: Deploy
+
+# -----------------------------------------------------------------------------
+# 'workflow_run' = trigger this workflow when ANOTHER workflow completes.
+# This is what chains CI -> CD together.
+# -----------------------------------------------------------------------------
 on:
   workflow_run:
-    workflows: ["Backend CI"]
-    branches: [main]
-    types: [completed]
+    workflows: ["Backend CI"]   # must EXACTLY match the 'name:' in ci.yml
+    branches: [main]            # only react to CI runs that happened on main
+    types: [completed]          # fire when the CI run finishes (any result)
 
 jobs:
   deploy:
     name: Deploy to Production
     runs-on: ubuntu-latest
+
+    # CRITICAL GUARD: 'completed' fires even when CI FAILED. This 'if' makes
+    # sure we ONLY deploy when CI actually SUCCEEDED. Never ship broken code.
     if: github.event.workflow_run.conclusion == 'success'
-    
+
     steps:
+      # Download the package that the CI 'build' job uploaded.
+      # Because this is a different workflow, we must point at the CI run's id
+      # and pass a token so Actions is allowed to fetch its artifact.
       - name: Download artifact
         uses: actions/download-artifact@v4
         with:
           name: backend-artifact
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}   # the CI run we reacted to
+          github-token: ${{ secrets.GITHUB_TOKEN }}      # auto-provided by GitHub
 
+      # ----------------------------------------------------------------------
+      # SECRETS: ${{ secrets.X }} pulls values stored in
+      # GitHub repo -> Settings -> Secrets and variables -> Actions.
+      # They are encrypted, masked in logs, and NEVER committed to the repo.
+      # This is the right way to handle SSH keys, hosts, DB passwords, etc.
+      # ----------------------------------------------------------------------
+      # Set up SSH so this runner can log into the production server.
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
+          # Write the private key (a secret) to a file and lock its permissions.
           echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          # Pre-trust the server's fingerprint so SSH doesn't prompt us.
           ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts
 
+      # The actual deployment. Two parts:
+      #   1) scp  = copy the package onto the server.
+      #   2) ssh  = log in and run the release steps remotely.
       - name: Deploy to server
         run: |
+          # Copy the build artifact up to the server's /tmp folder.
           scp -i ~/.ssh/deploy_key backend.tar.gz \
             ubuntu@${{ secrets.EC2_HOST }}:/tmp/
 
+          # Everything between << 'EOF' and EOF runs ON THE SERVER, not here.
+          # The quotes around 'EOF' stop the runner from expanding variables
+          # too early - but ${{ secrets }} are substituted by Actions first.
           ssh -i ~/.ssh/deploy_key ubuntu@${{ secrets.EC2_HOST }} << 'EOF'
-            set -e
+            set -e                       # stop immediately if any command fails
 
             cd /opt/taskapp/backend
 
-            # Backup
+            # Backup: keep a copy of the current release so we can roll back.
             sudo cp -r . ../backup.$(date +%s) || true
 
-            # Extract new code
+            # Extract new code over the top of the app directory.
             sudo -u taskapp tar -xzf /tmp/backend.tar.gz
 
-            # Install deps
+            # Install any new/updated Python dependencies into the virtualenv.
             sudo -u taskapp venv/bin/pip install -r requirements.txt
 
-            # Run migrations (KEY STEP FOR TEACHING)
+            # Run migrations (KEY STEP FOR TEACHING): update the live database
+            # schema to match the new code BEFORE we restart the app.
+            # The env vars come from GitHub Secrets, injected just for this run.
             sudo -u taskapp \
               DATABASE_HOST="${{ secrets.DATABASE_HOST }}" \
               DATABASE_PORT="${{ secrets.DATABASE_PORT }}" \
@@ -55,19 +97,12 @@ jobs:
               DATABASE_PASSWORD="${{ secrets.DATABASE_PASSWORD }}" \
               venv/bin/alembic upgrade head
 
-            # Restart
+            # Restart the service so it loads the new code.
             sudo systemctl restart taskapp-backend
 
-            # Health check
+            # Health check: wait a moment, then confirm the app is alive.
+            # 'curl -f' fails (non-zero exit) on an error response, so a bad
+            # deploy makes this step - and the whole job - go red.
             sleep 3
             curl -f http://localhost:5000/api/health
           EOF
-
-
-
-
-
-
-
-
-
